@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -20,12 +22,16 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 )
 
-const defaultListen = "127.0.0.1:4444"
+const (
+	defaultListen      = "127.0.0.1:4444"
+	configTransferPath = "/admin/configtransfer.cgi"
+)
 
 type config struct {
 	listen       string
@@ -179,7 +185,7 @@ func newProxy(cfg config, targetURL *url.URL) http.Handler {
 	}
 
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.Transport = transport
+	proxy.Transport = newConfigTransferTransport(transport)
 	proxy.ErrorLog = log.New(os.Stderr, "proxy: ", log.LstdFlags)
 	proxy.Director = func(r *http.Request) {
 		r.URL.Scheme = targetURL.Scheme
@@ -203,6 +209,105 @@ func newProxy(cfg config, targetURL *url.URL) http.Handler {
 	}
 
 	return proxy
+}
+
+type configTransferTransport struct {
+	normal, configTransfer *http.Transport
+}
+
+func newConfigTransferTransport(normal *http.Transport) *configTransferTransport {
+	transfer := normal.Clone()
+	// Each connection carries one response so the reader can hand off to the
+	// standard transport as soon as it reaches the body.
+	transfer.DisableKeepAlives = true
+	transfer.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := normal.DialTLSContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &configTransferConn{Conn: conn, reader: bufio.NewReader(conn)}, nil
+	}
+	return &configTransferTransport{normal: normal, configTransfer: transfer}
+}
+
+func (t *configTransferTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == configTransferPath {
+		return t.configTransfer.RoundTrip(req)
+	}
+	return t.normal.RoundTrip(req)
+}
+
+// Some CUSP firmware emits a status line and these download headers without
+// line feeds, sometimes after Apache has already written the real status line.
+var joinedDownloadHeaders = regexp.MustCompile(
+	`^(HTTP/1\.[01] 200 OK)\r?Date: ([^\r\n]+ GMT)\r?Server: (Apache/[^\r\n]+)\r?Connection: close\r?(?i:Content-Type): application/octet-stream\r?\n$`,
+)
+
+type configTransferConn struct {
+	net.Conn
+	reader   *bufio.Reader
+	pending  []byte
+	readErr  error
+	status   string
+	passthru bool
+}
+
+func (c *configTransferConn) Read(p []byte) (int, error) {
+	if len(c.pending) == 0 {
+		if c.passthru {
+			return c.reader.Read(p)
+		}
+		line, err := c.reader.ReadSlice('\n')
+		c.pending = line
+		if err == nil {
+			c.pending = c.repairHeaderLine(line)
+		} else {
+			// The normal parser can still handle a line longer than our buffer.
+			c.passthru = true
+			if err != bufio.ErrBufferFull {
+				c.readErr = err
+			}
+		}
+	}
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	if len(c.pending) == 0 {
+		return n, c.readErr
+	}
+	return n, nil
+}
+
+func (c *configTransferConn) repairHeaderLine(line []byte) []byte {
+	if bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n")) {
+		// An interim response can be followed by the real download headers.
+		c.passthru = len(c.status) != 3 || c.status[0] != '1' || c.status == "101"
+		c.status = ""
+		return line
+	}
+
+	firstLine := c.status == ""
+	if firstLine && len(line) >= 12 {
+		c.status = string(line[9:12])
+	}
+	if c.status != "200" {
+		return line
+	}
+	match := joinedDownloadHeaders.FindSubmatch(line)
+	if match == nil {
+		return line
+	}
+
+	var headers bytes.Buffer
+	if firstLine {
+		headers.Write(match[1])
+		headers.WriteString("\r\n")
+	}
+	headers.WriteString("Date: ")
+	headers.Write(match[2])
+	headers.WriteString("\r\nServer: ")
+	headers.Write(match[3])
+	headers.WriteString("\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n")
+	return headers.Bytes()
 }
 
 func legacyTLSDialer(timeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
